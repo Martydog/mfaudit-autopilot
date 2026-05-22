@@ -1,0 +1,12 @@
+.env
+
+__pycache__/
+*.pyc
+
+data/archive/files/*
+data/archive/runs/*
+data/runs/*
+
+!data/archive/files/.gitkeep
+!data/archive/runs/.gitkeep
+!data/runs/.gitkeep
