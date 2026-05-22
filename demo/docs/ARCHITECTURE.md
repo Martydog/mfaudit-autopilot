@@ -19,7 +19,7 @@ Source files
   -> write per-run manifest
   -> run_mfaudit.sh
   -> MFAudit execution
-  -> PDF and CSV output
+  -> PDF, CSV and JSON output
 ```
 
 ## Evidence handling
@@ -56,12 +56,13 @@ This allows later integrity verification of archived evidence.
 - validates control file references
 - parses comma-separated control lists
 - creates isolated run output directories
-- preserves report.pdf and controls_results.csv
+- preserves report.pdf, controls_results.csv and controls_results.json
 
 ## Output structure
 
 ```text
 data/runs/<system>/<timestamp>/
 ├── report.pdf
-└── controls_results.csv
+├── controls_results.csv
+└── controls_results.json
 ```

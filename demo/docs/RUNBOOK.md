@@ -43,6 +43,7 @@ Execution checks:
 - SETROPTS exists
 - control files exist
 - MFAUDIT_ANONYMIZE is true or false
+- MFAUDIT_FORMATS contains only CSV, PDF or JSON
 - mfaudit command is available
 
 ## Expected archive output
@@ -61,7 +62,8 @@ data/archive/runs/<system>/<timestamp>/
 ```text
 data/runs/<system>/<timestamp>/
 ├── report.pdf
-└── controls_results.csv
+├── controls_results.csv
+└── controls_results.json
 ```
 
 ## Verify evidence integrity manually

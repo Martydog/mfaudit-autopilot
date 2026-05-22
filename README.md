@@ -10,9 +10,10 @@ MFAudit Autopilot provides:
 - evidence validation and archiving
 - SHA-256 integrity verification
 - deduplicated evidence storage
-- CSV and PDF execution workflow
+- CSV, PDF and JSON execution workflow
 - isolated runs by system and timestamp
 - support for multiple control sets
+- repeatable control baseline downloads
 
 MFAudit itself remains responsible for:
 
@@ -58,6 +59,7 @@ MFAUDIT_RUNS_DIR=data/runs
 MFAUDIT_ARCHIVE_DIR=data/archive
 
 MFAUDIT_CONTROLS=controls/custom-controls.yaml
+MFAUDIT_FORMATS=CSV,PDF,JSON
 
 MFAUDIT_ANONYMIZE=false
 ```
@@ -92,6 +94,22 @@ Multiple control files are supported through comma-separated values:
 MFAUDIT_CONTROLS=controls/control-set-1.yaml,controls/control-set-2.yaml
 ```
 
+## Output formats
+
+Output formats are configured through a comma-separated list without spaces:
+
+```env
+MFAUDIT_FORMATS=CSV,PDF,JSON
+```
+
+Supported values:
+
+```text
+CSV
+PDF
+JSON
+```
+
 ## Execution flow
 
 1. Validate source evidence
@@ -99,7 +117,7 @@ MFAUDIT_CONTROLS=controls/control-set-1.yaml,controls/control-set-2.yaml
 3. Archive evidence only once per unique hash
 4. Create versioned manifest per validation run
 5. Execute MFAudit
-6. Preserve report.pdf and controls_results.csv
+6. Preserve report.pdf, controls_results.csv and controls_results.json
 
 ## Using Makefile
 
@@ -166,17 +184,19 @@ Purpose:
 - validate configured input files
 - validate control file references
 - validate MFAUDIT_ANONYMIZE is true or false
+- validate MFAUDIT_FORMATS contains only CSV, PDF or JSON
 - separate output per execution run
 - support multiple control files
-- preserve MFAudit PDF and CSV outputs
-- keep report.pdf and controls_results.csv as execution output
+- preserve MFAudit PDF, CSV and JSON outputs
+- keep report.pdf, controls_results.csv and controls_results.json as execution output
 
 Example run output:
 
 ```text
 data/runs/SYSTEM_NAME/20260521_215000/
 ├── report.pdf
-└── controls_results.csv
+├── controls_results.csv
+└── controls_results.json
 ```
 
 ## update_controls.sh

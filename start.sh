@@ -26,6 +26,7 @@ MFAUDIT_RUNS_DIR=data/runs
 MFAUDIT_ARCHIVE_DIR=data/archive
 
 MFAUDIT_CONTROLS=controls/custom-controls.yaml
+MFAUDIT_FORMATS=CSV,PDF,JSON
 
 MFAUDIT_ANONYMIZE=false
 ENVEOF
@@ -193,12 +194,40 @@ require_var "SETROPTS_PATH"
 require_var "MFAUDIT_SYSTEM_NAME"
 require_var "MFAUDIT_RUNS_DIR"
 require_var "MFAUDIT_CONTROLS"
+require_var "MFAUDIT_FORMATS"
 require_var "MFAUDIT_ANONYMIZE"
 
 if [[ "${MFAUDIT_ANONYMIZE}" != "true" && "${MFAUDIT_ANONYMIZE}" != "false" ]]; then
   echo "[ERROR] MFAUDIT_ANONYMIZE must be true or false"
   exit 1
 fi
+
+IFS="," read -ra FORMAT_VALUES <<< "${MFAUDIT_FORMATS}"
+FORMAT_ARGS=()
+
+for format in "${FORMAT_VALUES[@]}"; do
+  format="${format#"${format%%[![:space:]]*}"}"
+  format="${format%"${format##*[![:space:]]}"}"
+  format="${format^^}"
+
+  case "${format}" in
+    CSV|PDF|JSON)
+      FORMAT_ARGS+=("${format}")
+      ;;
+    *)
+      echo "[ERROR] Unsupported MFAUDIT_FORMATS value: ${format}"
+      echo "[ERROR] Supported values: CSV, PDF, JSON"
+      exit 1
+      ;;
+  esac
+done
+
+if [[ "${#FORMAT_ARGS[@]}" -eq 0 ]]; then
+  echo "[ERROR] MFAUDIT_FORMATS must contain at least one format"
+  exit 1
+fi
+
+MFAUDIT_FORMATS_NORMALIZED="$(IFS=,; echo "${FORMAT_ARGS[*]}")"
 
 require_file "${IRRDBU00_PATH}" "IRRDBU00"
 require_file "${SETROPTS_PATH}" "SETROPTS"
@@ -230,6 +259,7 @@ echo "[INFO] Starting MFAudit"
 echo "[INFO] IRRDBU00: ${IRRDBU00_PATH}"
 echo "[INFO] SETROPTS: ${SETROPTS_PATH}"
 echo "[INFO] Controls: ${MFAUDIT_CONTROLS}"
+echo "[INFO] Formats: ${MFAUDIT_FORMATS_NORMALIZED}"
 echo "[INFO] Output: ${RUN_DIR}"
 
 mfaudit \
@@ -238,6 +268,7 @@ mfaudit \
   "${CONTROL_ARGS[@]}" \
   --system-name "${MFAUDIT_SYSTEM_NAME}" \
   --report-date "${REPORT_DATE}" \
+  --format "${MFAUDIT_FORMATS_NORMALIZED}" \
   --out "${RUN_DIR}" \
   "${ANONYMIZE_ARGS[@]}"
 
@@ -301,7 +332,6 @@ SCRIPTEOF
 
 chmod +x "${PROJECT_NAME}/scripts/update_controls.sh"
 
-
 cat > "${PROJECT_NAME}/README.md" <<'READMEEOF'
 # MFAudit Autopilot
 
@@ -315,9 +345,10 @@ MFAudit Autopilot provides:
 - evidence validation and archiving
 - SHA-256 integrity verification
 - deduplicated evidence storage
-- CSV and PDF execution workflow
+- CSV, PDF and JSON execution workflow
 - isolated runs by system and timestamp
 - support for multiple control sets
+- repeatable control baseline downloads
 
 MFAudit itself remains responsible for:
 
@@ -363,6 +394,7 @@ MFAUDIT_RUNS_DIR=data/runs
 MFAUDIT_ARCHIVE_DIR=data/archive
 
 MFAUDIT_CONTROLS=controls/custom-controls.yaml
+MFAUDIT_FORMATS=CSV,PDF,JSON
 
 MFAUDIT_ANONYMIZE=false
 ```
@@ -397,6 +429,22 @@ Multiple control files are supported through comma-separated values:
 MFAUDIT_CONTROLS=controls/control-set-1.yaml,controls/control-set-2.yaml
 ```
 
+## Output formats
+
+Output formats are configured through a comma-separated list without spaces:
+
+```env
+MFAUDIT_FORMATS=CSV,PDF,JSON
+```
+
+Supported values:
+
+```text
+CSV
+PDF
+JSON
+```
+
 ## Execution flow
 
 1. Validate source evidence
@@ -404,7 +452,7 @@ MFAUDIT_CONTROLS=controls/control-set-1.yaml,controls/control-set-2.yaml
 3. Archive evidence only once per unique hash
 4. Create versioned manifest per validation run
 5. Execute MFAudit
-6. Preserve report.pdf and controls_results.csv
+6. Preserve report.pdf, controls_results.csv and controls_results.json
 
 ## Using Makefile
 
@@ -471,17 +519,19 @@ Purpose:
 - validate configured input files
 - validate control file references
 - validate MFAUDIT_ANONYMIZE is true or false
+- validate MFAUDIT_FORMATS contains only CSV, PDF or JSON
 - separate output per execution run
 - support multiple control files
-- preserve MFAudit PDF and CSV outputs
-- keep report.pdf and controls_results.csv as execution output
+- preserve MFAudit PDF, CSV and JSON outputs
+- keep report.pdf, controls_results.csv and controls_results.json as execution output
 
 Example run output:
 
 ```text
 data/runs/SYSTEM_NAME/20260521_215000/
 ├── report.pdf
-└── controls_results.csv
+├── controls_results.csv
+└── controls_results.json
 ```
 
 ## update_controls.sh
@@ -549,7 +599,7 @@ Source files
   -> write per-run manifest
   -> run_mfaudit.sh
   -> MFAudit execution
-  -> PDF and CSV output
+  -> PDF, CSV and JSON output
 ```
 
 ## Evidence handling
@@ -586,14 +636,15 @@ This allows later integrity verification of archived evidence.
 - validates control file references
 - parses comma-separated control lists
 - creates isolated run output directories
-- preserves report.pdf and controls_results.csv
+- preserves report.pdf, controls_results.csv and controls_results.json
 
 ## Output structure
 
 ```text
 data/runs/<system>/<timestamp>/
 ├── report.pdf
-└── controls_results.csv
+├── controls_results.csv
+└── controls_results.json
 ```
 ARCHIEOF
 
@@ -643,6 +694,7 @@ Execution checks:
 - SETROPTS exists
 - control files exist
 - MFAUDIT_ANONYMIZE is true or false
+- MFAUDIT_FORMATS contains only CSV, PDF or JSON
 - mfaudit command is available
 
 ## Expected archive output
@@ -661,7 +713,8 @@ data/archive/runs/<system>/<timestamp>/
 ```text
 data/runs/<system>/<timestamp>/
 ├── report.pdf
-└── controls_results.csv
+├── controls_results.csv
+└── controls_results.json
 ```
 
 ## Verify evidence integrity manually
