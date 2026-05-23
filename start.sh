@@ -189,6 +189,93 @@ require_command() {
   fi
 }
 
+json_string() {
+  local value="$1"
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  printf '%s' "${value}"
+}
+
+write_manifest() {
+  local exit_code="$1"
+  local latest_flag="$2"
+
+  {
+    echo "{"
+    echo '  "schema_version": "1.0",'
+    echo '  "tool": "mfaudit-autopilot",'
+    echo "  \"system_name\": \"$(json_string "${MFAUDIT_SYSTEM_NAME}")\","
+    echo "  \"run_timestamp\": \"$(json_string "${RUN_TIMESTAMP}")\","
+    echo "  \"report_date\": \"$(json_string "${REPORT_DATE}")\","
+    echo "  \"run_dir\": \"$(json_string "${RUN_DIR}")\","
+    echo "  \"latest_pointer_updated\": ${latest_flag},"
+    echo "  \"exit_code\": ${exit_code},"
+    echo '  "inputs": {'
+    echo '    "irrdbu00": {'
+    echo "      \"path\": \"$(json_string "${IRRDBU00_PATH}")\","
+    echo "      \"sha256\": \"$(json_string "${IRRDBU00_SHA256}")\""
+    echo '    },'
+    echo '    "setropts": {'
+    echo "      \"path\": \"$(json_string "${SETROPTS_PATH}")\","
+    echo "      \"sha256\": \"$(json_string "${SETROPTS_SHA256}")\""
+    echo '    }'
+    echo '  },'
+    echo '  "controls": ['
+
+    local i
+    local control_suffix
+
+    for i in "${!CONTROL_PATHS[@]}"; do
+      control_suffix=""
+
+      if [[ "${i}" -lt "$((${#CONTROL_PATHS[@]} - 1))" ]]; then
+        control_suffix=","
+      fi
+
+      cat <<EOF
+    {
+      "path": "$(json_string "${CONTROL_PATHS[$i]}")",
+      "sha256": "$(json_string "${CONTROL_HASHES[$i]}")"
+    }${control_suffix}
+EOF
+    done
+
+    echo '  ],'
+    echo "  \"formats\": \"$(json_string "${MFAUDIT_FORMATS_NORMALIZED}")\","
+    echo "  \"anonymize\": ${MFAUDIT_ANONYMIZE},"
+    echo '  "output_files": ['
+
+    local output_files=()
+    local output_file
+
+    while IFS= read -r -d '' output_file; do
+      output_files+=("${output_file}")
+    done < <(
+      find "${RUN_DIR}" \
+        -maxdepth 1 \
+        -type f \
+        ! -name manifest.json \
+        -printf '%f\0' \
+        | sort -z
+    )
+
+    local output_suffix
+
+    for i in "${!output_files[@]}"; do
+      output_suffix=""
+
+      if [[ "${i}" -lt "$((${#output_files[@]} - 1))" ]]; then
+        output_suffix=","
+      fi
+
+      echo "    \"$(json_string "${output_files[$i]}")\"${output_suffix}"
+    done
+
+    echo '  ]'
+    echo "}"
+  } > "${RUN_DIR}/manifest.json"
+}
+
 require_var "IRRDBU00_PATH"
 require_var "SETROPTS_PATH"
 require_var "MFAUDIT_SYSTEM_NAME"
@@ -232,15 +319,28 @@ MFAUDIT_FORMATS_NORMALIZED="$(IFS=,; echo "${FORMAT_ARGS[*]}")"
 require_file "${IRRDBU00_PATH}" "IRRDBU00"
 require_file "${SETROPTS_PATH}" "SETROPTS"
 require_command "mfaudit"
+require_command "sha256sum"
+require_command "awk"
+require_command "find"
+require_command "sort"
+require_command "ln"
+require_command "readlink"
 
 REPORT_DATE="$(date +%Y-%m-%d)"
 RUN_TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
-RUN_DIR="${MFAUDIT_RUNS_DIR}/${MFAUDIT_SYSTEM_NAME}/${RUN_TIMESTAMP}"
+RUN_BASE_DIR="${MFAUDIT_RUNS_DIR}/${MFAUDIT_SYSTEM_NAME}"
+RUN_DIR="${RUN_BASE_DIR}/${RUN_TIMESTAMP}"
+LATEST_LINK="${RUN_BASE_DIR}/latest"
 
 mkdir -p "${RUN_DIR}"
 
+IRRDBU00_SHA256="$(sha256sum "${IRRDBU00_PATH}" | awk '{print $1}')"
+SETROPTS_SHA256="$(sha256sum "${SETROPTS_PATH}" | awk '{print $1}')"
+
 IFS="," read -ra CONTROL_FILES <<< "${MFAUDIT_CONTROLS}"
 CONTROL_ARGS=()
+CONTROL_PATHS=()
+CONTROL_HASHES=()
 
 for control in "${CONTROL_FILES[@]}"; do
   control="${control#"${control%%[![:space:]]*}"}"
@@ -248,7 +348,14 @@ for control in "${CONTROL_FILES[@]}"; do
 
   require_file "${control}" "Control file"
   CONTROL_ARGS+=(--controls "${control}")
+  CONTROL_PATHS+=("${control}")
+  CONTROL_HASHES+=("$(sha256sum "${control}" | awk '{print $1}')")
 done
+
+if [[ "${#CONTROL_ARGS[@]}" -eq 0 ]]; then
+  echo "[ERROR] MFAUDIT_CONTROLS must contain at least one control file"
+  exit 1
+fi
 
 ANONYMIZE_ARGS=()
 if [[ "${MFAUDIT_ANONYMIZE}" == "true" ]]; then
@@ -257,11 +364,14 @@ fi
 
 echo "[INFO] Starting MFAudit"
 echo "[INFO] IRRDBU00: ${IRRDBU00_PATH}"
+echo "[INFO] IRRDBU00 SHA256: ${IRRDBU00_SHA256}"
 echo "[INFO] SETROPTS: ${SETROPTS_PATH}"
+echo "[INFO] SETROPTS SHA256: ${SETROPTS_SHA256}"
 echo "[INFO] Controls: ${MFAUDIT_CONTROLS}"
 echo "[INFO] Formats: ${MFAUDIT_FORMATS_NORMALIZED}"
 echo "[INFO] Output: ${RUN_DIR}"
 
+set +e
 mfaudit \
   --irrdbu00 "${IRRDBU00_PATH}" \
   --setropts "${SETROPTS_PATH}" \
@@ -271,24 +381,180 @@ mfaudit \
   --format "${MFAUDIT_FORMATS_NORMALIZED}" \
   --out "${RUN_DIR}" \
   "${ANONYMIZE_ARGS[@]}"
+MFAUDIT_EXIT_CODE="$?"
+set -e
 
-echo "[INFO] MFAudit completed"
+if [[ "${MFAUDIT_EXIT_CODE}" -eq 0 ]]; then
+  ln -sfn "${RUN_TIMESTAMP}" "${LATEST_LINK}"
+  write_manifest "${MFAUDIT_EXIT_CODE}" "true"
+  echo "[INFO] MFAudit completed"
+else
+  write_manifest "${MFAUDIT_EXIT_CODE}" "false"
+  echo "[ERROR] MFAudit failed with exit code ${MFAUDIT_EXIT_CODE}"
+  echo "[INFO] Failed run manifest: ${RUN_DIR}/manifest.json"
+  exit "${MFAUDIT_EXIT_CODE}"
+fi
+
 echo "[INFO] Output directory: ${RUN_DIR}"
+echo "[INFO] Run manifest: ${RUN_DIR}/manifest.json"
+echo "[INFO] Latest run pointer: ${LATEST_LINK}"
 ls -la "${RUN_DIR}"
 SCRIPTEOF
 
 chmod +x "${PROJECT_NAME}/scripts/run_mfaudit.sh"
+
+cat > "${PROJECT_NAME}/scripts/show_last_run.sh" <<'SCRIPTEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+ENV_FILE=".env"
+
+if [[ ! -f "${ENV_FILE}" ]]; then
+  echo "[ERROR] Missing .env file. Copy .env.example to .env first."
+  exit 1
+fi
+
+set -a
+source "${ENV_FILE}"
+set +a
+
+if [[ -z "${MFAUDIT_RUNS_DIR:-}" ]]; then
+  echo "[ERROR] Missing variable: MFAUDIT_RUNS_DIR"
+  exit 1
+fi
+
+if [[ -z "${MFAUDIT_SYSTEM_NAME:-}" ]]; then
+  echo "[ERROR] Missing variable: MFAUDIT_SYSTEM_NAME"
+  exit 1
+fi
+
+LATEST_LINK="${MFAUDIT_RUNS_DIR}/${MFAUDIT_SYSTEM_NAME}/latest"
+
+if [[ ! -L "${LATEST_LINK}" ]]; then
+  echo "[ERROR] No latest run found: ${LATEST_LINK}"
+  exit 1
+fi
+
+RUN_PATH="$(readlink -f "${LATEST_LINK}")"
+MANIFEST="${RUN_PATH}/manifest.json"
+
+echo "[INFO] Latest run"
+echo "[INFO] Run directory: ${RUN_PATH}"
+echo
+
+if [[ ! -f "${MANIFEST}" ]]; then
+  echo "[ERROR] manifest.json not found: ${MANIFEST}"
+  exit 1
+fi
+
+cat "${MANIFEST}"
+SCRIPTEOF
+
+chmod +x "${PROJECT_NAME}/scripts/show_last_run.sh"
+
+cat > "${PROJECT_NAME}/scripts/compare_last_run.sh" <<'SCRIPTEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+ENV_FILE=".env"
+
+if [[ ! -f "${ENV_FILE}" ]]; then
+  echo "[ERROR] Missing .env file. Copy .env.example to .env first."
+  exit 1
+fi
+
+set -a
+source "${ENV_FILE}"
+set +a
+
+if [[ -z "${MFAUDIT_RUNS_DIR:-}" ]]; then
+  echo "[ERROR] Missing variable: MFAUDIT_RUNS_DIR"
+  exit 1
+fi
+
+if [[ -z "${MFAUDIT_SYSTEM_NAME:-}" ]]; then
+  echo "[ERROR] Missing variable: MFAUDIT_SYSTEM_NAME"
+  exit 1
+fi
+
+RUN_BASE="${MFAUDIT_RUNS_DIR}/${MFAUDIT_SYSTEM_NAME}"
+
+if [[ ! -d "${RUN_BASE}" ]]; then
+  echo "[ERROR] Run directory not found: ${RUN_BASE}"
+  exit 1
+fi
+
+mapfile -t RUNS < <(
+  find "${RUN_BASE}" \
+    -mindepth 1 \
+    -maxdepth 1 \
+    -type d \
+    ! -name latest \
+    | sort
+)
+
+if [[ "${#RUNS[@]}" -lt 2 ]]; then
+  echo "[ERROR] Need at least 2 runs for comparison"
+  exit 1
+fi
+
+CURRENT_RUN="${RUNS[-1]}"
+PREVIOUS_RUN="${RUNS[-2]}"
+
+PREVIOUS_MANIFEST="${PREVIOUS_RUN}/manifest.json"
+CURRENT_MANIFEST="${CURRENT_RUN}/manifest.json"
+
+if [[ ! -f "${PREVIOUS_MANIFEST}" ]]; then
+  echo "[ERROR] Missing previous manifest: ${PREVIOUS_MANIFEST}"
+  exit 1
+fi
+
+if [[ ! -f "${CURRENT_MANIFEST}" ]]; then
+  echo "[ERROR] Missing current manifest: ${CURRENT_MANIFEST}"
+  exit 1
+fi
+
+echo "[INFO] Previous run: ${PREVIOUS_RUN}"
+echo "[INFO] Current run:  ${CURRENT_RUN}"
+echo
+
+echo "[INFO] Manifest comparison"
+echo "------------------------------------------------------------"
+diff -u "${PREVIOUS_MANIFEST}" "${CURRENT_MANIFEST}" || true
+
+PREVIOUS_JSON="${PREVIOUS_RUN}/controls_results.json"
+CURRENT_JSON="${CURRENT_RUN}/controls_results.json"
+PREVIOUS_CSV="${PREVIOUS_RUN}/controls_results.csv"
+CURRENT_CSV="${CURRENT_RUN}/controls_results.csv"
+
+if [[ -f "${PREVIOUS_JSON}" && -f "${CURRENT_JSON}" ]]; then
+  echo
+  echo "[INFO] JSON findings comparison"
+  echo "------------------------------------------------------------"
+  diff -u "${PREVIOUS_JSON}" "${CURRENT_JSON}" || true
+elif [[ -f "${PREVIOUS_CSV}" && -f "${CURRENT_CSV}" ]]; then
+  echo
+  echo "[INFO] CSV findings comparison"
+  echo "------------------------------------------------------------"
+  diff -u "${PREVIOUS_CSV}" "${CURRENT_CSV}" || true
+else
+  echo
+  echo "[INFO] No comparable findings file found. Expected controls_results.json or controls_results.csv in both runs."
+fi
+SCRIPTEOF
+
+chmod +x "${PROJECT_NAME}/scripts/compare_last_run.sh"
 
 cat > "${PROJECT_NAME}/scripts/update_controls.sh" <<'SCRIPTEOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
 # -----------------------------------------------------------------------------
-# download_controls.sh
+# update_controls.sh
 #
 # This script downloads the latest MFAudit controls.yaml file directly from
 # the official MFAudit GitHub repository and stores it locally in the
-# ./mfaudit-autopilot/controls directory.
+# ./controls directory.
 #
 # Purpose:
 # - ensure a consistent and repeatable control baseline;
@@ -347,6 +613,9 @@ MFAudit Autopilot provides:
 - deduplicated evidence storage
 - CSV, PDF and JSON execution workflow
 - isolated runs by system and timestamp
+- machine-readable run manifests
+- latest-run review
+- previous-run comparison
 - support for multiple control sets
 - repeatable control baseline downloads
 
@@ -361,7 +630,7 @@ MFAudit itself remains responsible for:
 ```text
 controls/                    MFAudit YAML control files
 data/archive/files/          Deduplicated archived evidence files
-data/archive/runs/           Per-run manifests
+data/archive/runs/           Per-validation manifests
 data/runs/                   MFAudit execution output
 docs/                        Documentation
 scripts/                     Operational scripts
@@ -450,9 +719,11 @@ JSON
 1. Validate source evidence
 2. Calculate SHA-256 hashes
 3. Archive evidence only once per unique hash
-4. Create versioned manifest per validation run
+4. Create validation manifest
 5. Execute MFAudit
-6. Preserve report.pdf, controls_results.csv and controls_results.json
+6. Create run manifest
+7. Update the latest-run pointer
+8. Preserve report.pdf, controls_results.csv and controls_results.json
 
 ## Using Makefile
 
@@ -476,6 +747,8 @@ make help
 make validate
 make run
 make update-controls
+make last-run
+make compare-last-run
 make verify-evidence
 make clean
 ```
@@ -489,7 +762,7 @@ Purpose:
 - validate evidence is not empty
 - calculate SHA-256 hashes
 - archive evidence files only once per unique hash
-- create a per-run manifest file
+- create a per-validation manifest file
 
 Example archive layout:
 
@@ -502,7 +775,7 @@ data/archive/runs/SYSTEM_NAME/20260521_214500/
 └── manifest.txt
 ```
 
-The manifest records:
+The validation manifest records:
 
 - system name
 - execution timestamp
@@ -523,7 +796,8 @@ Purpose:
 - separate output per execution run
 - support multiple control files
 - preserve MFAudit PDF, CSV and JSON outputs
-- keep report.pdf, controls_results.csv and controls_results.json as execution output
+- create a machine-readable `manifest.json`
+- update the `latest` symlink after a successful run
 
 Example run output:
 
@@ -531,8 +805,71 @@ Example run output:
 data/runs/SYSTEM_NAME/20260521_215000/
 ├── report.pdf
 ├── controls_results.csv
-└── controls_results.json
+├── controls_results.json
+└── manifest.json
+
+data/runs/SYSTEM_NAME/latest -> 20260521_215000
 ```
+
+## Run manifest
+
+Each MFAudit run writes:
+
+```text
+data/runs/<system>/<timestamp>/manifest.json
+```
+
+The manifest records:
+
+- schema version
+- system name
+- run timestamp
+- report date
+- run directory
+- input evidence paths
+- input evidence SHA-256 hashes
+- control file paths
+- control file SHA-256 hashes
+- output formats
+- anonymization setting
+- MFAudit exit code
+- generated output files
+- whether the latest pointer was updated
+
+This makes every run reviewable and supports later comparison.
+
+## Last run review
+
+Show the most recent successful run manifest:
+
+```bash
+make last-run
+```
+
+This reads:
+
+```text
+data/runs/<system>/latest/manifest.json
+```
+
+## Run comparison
+
+Compare the latest run with the previous run:
+
+```bash
+make compare-last-run
+```
+
+The comparison shows:
+
+- manifest differences
+- changed evidence hashes
+- changed control hashes
+- changed formats or settings
+- JSON finding differences when `controls_results.json` exists in both runs
+- CSV finding differences when JSON is not available but `controls_results.csv` exists in both runs
+
+This is useful for baseline drift detection, repeatability checks and audit review.
 
 ## update_controls.sh
 
@@ -575,6 +912,8 @@ This prevents unnecessary duplicate evidence storage between runs.
 - MFAudit reads directly from configured source paths
 - MFAudit must already be installed in the active Python environment
 - Archived evidence is referenced by SHA-256 hash
+- Successful runs update `data/runs/<system>/latest`
+- Failed runs still write a `manifest.json`, but do not update `latest`
 READMEEOF
 
 cat > "${PROJECT_NAME}/docs/ARCHITECTURE.md" <<'ARCHIEOF'
@@ -588,6 +927,8 @@ cat > "${PROJECT_NAME}/docs/ARCHITECTURE.md" <<'ARCHIEOF'
 - Avoid repeated storage of large IRRDBU00 files
 - Separate execution runs by timestamp and system
 - Support multiple control sets
+- Record machine-readable run metadata
+- Support latest-run review and previous-run comparison
 
 ## Current architecture
 
@@ -596,10 +937,13 @@ Source files
   -> validate_input.sh
   -> hash evidence
   -> archive only new unique files
-  -> write per-run manifest
+  -> write validation manifest
   -> run_mfaudit.sh
   -> MFAudit execution
+  -> write run manifest.json
+  -> update latest symlink
   -> PDF, CSV and JSON output
+  -> show_last_run.sh / compare_last_run.sh
 ```
 
 ## Evidence handling
@@ -617,7 +961,7 @@ Each validation run creates a manifest:
 data/archive/runs/<system>/<timestamp>/manifest.txt
 ```
 
-The manifest records:
+The validation manifest records:
 
 - system name
 - timestamp
@@ -635,8 +979,65 @@ This allows later integrity verification of archived evidence.
 - validates input files
 - validates control file references
 - parses comma-separated control lists
+- calculates input evidence hashes
+- calculates control file hashes
 - creates isolated run output directories
+- runs MFAudit
+- writes `manifest.json`
+- updates `data/runs/<system>/latest` after successful execution
 - preserves report.pdf, controls_results.csv and controls_results.json
+
+## Run manifest
+
+Each execution run writes:
+
+```text
+data/runs/<system>/<timestamp>/manifest.json
+```
+
+The run manifest records:
+
+- schema version
+- system name
+- run timestamp
+- report date
+- run directory
+- IRRDBU00 path and SHA-256 hash
+- SETROPTS path and SHA-256 hash
+- control file paths and SHA-256 hashes
+- requested output formats
+- anonymization setting
+- MFAudit exit code
+- generated output files
+- latest-pointer update status
+
+Failed runs still write a manifest, but do not update the `latest` symlink.
+
+## Latest run pointer
+
+Successful runs update:
+
+```text
+data/runs/<system>/latest -> <timestamp>
+```
+
+This gives operational scripts and users a stable pointer to the most recent successful run.
+
+## Run comparison
+
+`compare_last_run.sh` compares the newest two timestamped run directories under:
+
+```text
+data/runs/<system>/
+```
+
+It compares:
+
+- `manifest.json`
+- `controls_results.json`, when present in both runs
+- `controls_results.csv`, when JSON is not available but CSV is present in both runs
+
+The comparison is intentionally simple and transparent. It uses standard `diff -u` output so the result is easy to review and paste into audit notes or change records.
 
 ## Output structure
 
@@ -644,7 +1045,10 @@ This allows later integrity verification of archived evidence.
 data/runs/<system>/<timestamp>/
 ├── report.pdf
 ├── controls_results.csv
-└── controls_results.json
+├── controls_results.json
+└── manifest.json
+
+data/runs/<system>/latest -> <timestamp>
 ```
 ARCHIEOF
 
@@ -697,6 +1101,20 @@ Execution checks:
 - MFAUDIT_FORMATS contains only CSV, PDF or JSON
 - mfaudit command is available
 
+A successful run updates:
+
+```text
+data/runs/<system>/latest
+```
+
+A failed run still writes:
+
+```text
+data/runs/<system>/<timestamp>/manifest.json
+```
+
+but does not update the latest-run pointer.
+
 ## Expected archive output
 
 ```text
@@ -714,8 +1132,51 @@ data/archive/runs/<system>/<timestamp>/
 data/runs/<system>/<timestamp>/
 ├── report.pdf
 ├── controls_results.csv
-└── controls_results.json
+├── controls_results.json
+└── manifest.json
+
+data/runs/<system>/latest -> <timestamp>
 ```
+
+## Review latest run
+
+```bash
+make last-run
+```
+
+Equivalent to:
+
+```bash
+./scripts/show_last_run.sh
+```
+
+This prints the latest successful run manifest.
+
+## Compare latest run with previous run
+
+```bash
+make compare-last-run
+```
+
+Equivalent to:
+
+```bash
+./scripts/compare_last_run.sh
+```
+
+This compares:
+
+- previous run manifest against current run manifest
+- previous JSON findings against current JSON findings, when available
+- previous CSV findings against current CSV findings, when JSON is not available
+
+Use this when you want to verify whether a run changed because of:
+
+- new source evidence
+- changed controls
+- changed MFAudit output formats
+- changed anonymization settings
+- new, removed or changed findings
 
 ## Verify evidence integrity manually
 
@@ -750,6 +1211,18 @@ Activate the correct virtual environment.
 ### Missing output files
 
 Review MFAudit output from `run_mfaudit.sh`.
+
+### No latest run found
+
+Run MFAudit successfully first:
+
+```bash
+make run
+```
+
+### Compare says at least two runs are needed
+
+Run MFAudit at least twice successfully for the configured system.
 RUNBOOKEOF
 
 cat > "${PROJECT_NAME}/.gitignore" <<'GITEOF'
@@ -771,7 +1244,7 @@ cat > "${PROJECT_NAME}/Makefile" <<'MAKEEOF'
 SHELL := /usr/bin/env bash
 .DEFAULT_GOAL := all
 
-.PHONY: help validate run all clean update-controls verify-evidence
+.PHONY: help validate run all clean update-controls last-run compare-last-run verify-evidence
 
 all: validate run
 
@@ -784,14 +1257,22 @@ run:
 update-controls:
 	./scripts/update_controls.sh
 
+last-run:
+	./scripts/show_last_run.sh
+
+compare-last-run:
+	./scripts/compare_last_run.sh
+
 help:
 	@echo "Available targets:"
-	@echo "  make                 Validate input and run MFAudit"
-	@echo "  make validate        Validate and archive evidence"
-	@echo "  make run             Execute MFAudit"
-	@echo "  make clean           Remove run outputs"
-	@echo "  make update-controls Download latest controls from MFaudit"
-	@echo "  make verify-evidence Verify archived evidence hashes"
+	@echo "  make                   Validate input and run MFAudit"
+	@echo "  make validate          Validate and archive evidence"
+	@echo "  make run               Execute MFAudit"
+	@echo "  make update-controls   Download latest controls from MFAudit"
+	@echo "  make last-run          Show latest successful run manifest"
+	@echo "  make compare-last-run  Compare latest run with previous run"
+	@echo "  make verify-evidence   Verify archived evidence hashes"
+	@echo "  make clean             Remove run outputs"
 
 clean:
 	rm -rf data/runs/*
